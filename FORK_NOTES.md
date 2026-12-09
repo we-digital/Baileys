@@ -116,3 +116,17 @@ participant-hash recovery. Then run the acceptance test against that candidate.
 The production consumer is `we-digital/wdgtl-evo-api`. It pins an immutable release
 asset plus lockfile integrity from this fork so branch movement cannot silently alter
 a production build.
+
+## Message-secret add-ons (7.0.0-rc14-wdgtl.6)
+
+Ported from upstream `eec783f6db` ("decrypt message secret addons on receive", released
+in v7.1.0): `Utils/message-addon.ts`, `Utils/message-secret-crypto.ts` and the
+`processMessageAddon` branch of `processMessage`. Encrypted edits
+(`secretEncryptedMessage`, MESSAGE_EDIT/EVENT_EDIT/POLL_EDIT) now arrive on
+`messages.update` as `editedMessage`; encrypted reactions on `messages.reaction`; poll
+votes and event responses on `messages.update`; encrypted comments on `messages.upsert`.
+The fork's own `encEventResponseMessage` branch is replaced by the upstream path (same
+event shape). Not ported: the message-secret key store (`393b1b18c5`, v7.2.0); parents
+are looked up through `getMessage`. The known-answer vectors live in
+`src/__tests__/fixtures/message-secret-kat.json` (upstream keeps them in the
+whatsapp-rust-bridge package).
