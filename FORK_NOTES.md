@@ -130,3 +130,11 @@ event shape). Not ported: the message-secret key store (`393b1b18c5`, v7.2.0); p
 are looked up through `getMessage`. The known-answer vectors live in
 `src/__tests__/fixtures/message-secret-kat.json` (upstream keeps them in the
 whatsapp-rust-bridge package).
+
+## Pairing QR refresh (7.0.0-rc14-wdgtl.7)
+
+Ported from upstream #3020 (released in v7.2.0): before pairing, the server can send
+`<notification type="companion_reg_refresh">` to retire the adv secret the QR carries. The
+socket now makes a new secret, emits `creds.update`, shows the same ref with it and acks the
+notification (the ack used to throw, because `creds.me` is unset before pairing). A paired
+session, or a pending pairing code, is left alone.
