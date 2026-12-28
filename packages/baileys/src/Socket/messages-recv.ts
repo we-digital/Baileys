@@ -52,12 +52,14 @@ import {
 	getStatusSessionScope,
 	handleIdentityChange,
 	hkdf,
+	type IdentityChangeResult,
 	isGroupStatusStanza,
 	makeAddonParentLookup,
 	MISSING_KEYS_ERROR_TEXT,
 	NACK_REASONS,
 	NO_MESSAGE_FOUND_ERROR_TEXT,
 	normalizeMessageContent,
+	participantHashAckAction,
 	runDetached,
 	SERVER_ERROR_CODES,
 	toNumber,
@@ -196,6 +198,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		sendNode,
 		relayMessage,
 		forgetGroupSenderKey,
+		invalidateGroupSenderKeysForIdentities,
+		getUSyncDevices,
 		sendReceipt,
 		uploadPreKeys,
 		sendPeerDataOperationMessage,
@@ -464,6 +468,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	const identityAssertDebounce = new NodeCache<boolean>({ stdTTL: 5, useClones: false })
 	/** In-flight identity refreshes — see handleIdentityChange M11 guard. */
 	const inFlightIdentityRefreshes = new Set<string>()
+	// At most one participant-hash repair + resend per group message within 10 minutes
+	const participantHashRetryCache = new LRUCache<string, true>({ max: 4096, ttl: 10 * 60 * 1000 })
 
 	let sendActiveReceipts = false
 
@@ -1526,6 +1532,138 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		})
 	}
 
+	const resolveIdentityAliases = async (from: string) => {
+		const normalizedFrom = jidNormalizedUser(from)
+		const aliases = [normalizedFrom]
+
+		try {
+			const mappedIdentity = isPnUser(normalizedFrom)
+				? await signalRepository.lidMapping.getLIDForPN(normalizedFrom)
+				: isLidUser(normalizedFrom)
+					? await signalRepository.lidMapping.getPNForLID(normalizedFrom)
+					: null
+
+			if (mappedIdentity) {
+				aliases.push(jidNormalizedUser(mappedIdentity))
+			}
+		} catch (error) {
+			logger.warn({ err: error, jid: from }, 'failed to resolve identity aliases')
+		}
+
+		return [...new Set(aliases)]
+	}
+
+	const dropCachedIdentityDevices = async (aliases: string[]) => {
+		await devicesMutex.mutex(async () => {
+			for (const alias of aliases) {
+				const decoded = jidDecode(alias)
+				if (decoded?.user) {
+					await userDevicesCache?.del(deviceCacheKey(decoded))
+				}
+			}
+		})
+	}
+
+	// Offline identity-change bursts on reconnect share one participating-groups query
+	const PARTICIPATING_GROUPS_TTL_MS = 60_000
+	let participatingGroupIds: { ids: string[]; fetchedAt: number } | undefined
+	let participatingGroupIdsInFlight: Promise<string[]> | undefined
+	const getParticipatingGroupIds = async () => {
+		if (participatingGroupIds && Date.now() - participatingGroupIds.fetchedAt < PARTICIPATING_GROUPS_TTL_MS) {
+			return participatingGroupIds.ids
+		}
+
+		// Recovery only needs the group IDs. Emitting groups.update here makes
+		// consumers refresh metadata for every group and can trigger a large
+		// WhatsApp rate-limit burst during reconnect/identity rotation.
+		participatingGroupIdsInFlight ??= sock
+			.groupFetchAllParticipating(false)
+			.then(groups => {
+				const ids = Object.keys(groups)
+				participatingGroupIds = { ids, fetchedAt: Date.now() }
+				return ids
+			})
+			.finally(() => {
+				participatingGroupIdsInFlight = undefined
+			})
+
+		return participatingGroupIdsInFlight
+	}
+
+	const invalidateIdentitySenderKeys = async (from: string, aliases: string[]) => {
+		try {
+			const groupIds = await getParticipatingGroupIds()
+			return await invalidateGroupSenderKeysForIdentities(groupIds, aliases)
+		} catch (error) {
+			logger.warn({ err: error, jid: from }, 'failed to invalidate group sender-key memory after identity change')
+			return { groupsChecked: 0, groupsUpdated: 0, deviceEntriesRemoved: 0 }
+		}
+	}
+
+	/** handleIdentityChange outcomes after which the peer's group sender-key delivery state is stale */
+	const SENDER_KEY_INVALIDATING_ACTIONS = new Set<IdentityChangeResult['action']>([
+		'session_refreshed',
+		'session_refresh_failed',
+		'skipped_offline',
+		'skipped_no_session'
+	])
+
+	/**
+	 * Upstream refreshes the session of the notifying JID only and leaves group sender keys to
+	 * the peer's retry receipts (WhiskeySockets/Baileys#2704). Here every device of the peer's PN
+	 * and LID gets a fresh session, and the peer's devices lose their sender-key delivery markers
+	 * in every group we share, so the next send to each group carries the sender key again.
+	 */
+	const processIdentityChangeNotification = async (node: BinaryNode) => {
+		const from = node.attrs.from
+		let aliases: string[] | undefined
+		const getAliases = async () => (aliases ??= await resolveIdentityAliases(from!))
+		let refreshedSessions = 0
+
+		const result = await handleIdentityChange(node, {
+			meId: authState.creds.me?.id,
+			meLid: authState.creds.me?.lid,
+			validateSession: signalRepository.validateSession,
+			// Refresh every device of both PN and LID aliases, enumerated without the user-device cache.
+			assertSessions: async (jids, force) => {
+				const identityAliases = [...new Set([...(await getAliases()), ...jids.map(jidNormalizedUser)])]
+				await dropCachedIdentityDevices(identityAliases)
+				const devices = await getUSyncDevices(identityAliases, false, false)
+				const sessionTargets = devices.length ? devices.map(device => device.jid) : jids
+				const didFetch = await assertSessions(sessionTargets, force)
+				refreshedSessions = sessionTargets.length
+				return didFetch
+			},
+			debounceCache: identityAssertDebounce,
+			inFlightRefreshes: inFlightIdentityRefreshes,
+			logger,
+			onBeforeSessionRefresh: reissueTcTokenAfterIdentityChange
+		})
+
+		if (result.action === 'no_identity_node') {
+			logger.info({ node }, 'unknown encrypt notification')
+			return
+		}
+
+		if (!from || !SENDER_KEY_INVALIDATING_ACTIONS.has(result.action)) {
+			return
+		}
+
+		const identityAliases = await getAliases()
+		if (!refreshedSessions) {
+			await dropCachedIdentityDevices(identityAliases)
+		}
+
+		const invalidation = await invalidateIdentitySenderKeys(from, identityAliases)
+		ev.emit('identity-change', {
+			jid: jidNormalizedUser(from),
+			aliases: identityAliases,
+			action: result.action,
+			...invalidation,
+			refreshedSessions
+		})
+	}
+
 	const handleEncryptNotification = async (node: BinaryNode) => {
 		const from = node.attrs.from
 		if (from === S_WHATSAPP_NET) {
@@ -1560,20 +1698,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				{ op: 'preKeyLow.uploadPreKeys', stanzaId }
 			)
 		} else {
-			const result = await handleIdentityChange(node, {
-				meId: authState.creds.me?.id,
-				meLid: authState.creds.me?.lid,
-				validateSession: signalRepository.validateSession,
-				assertSessions,
-				debounceCache: identityAssertDebounce,
-				inFlightRefreshes: inFlightIdentityRefreshes,
-				logger,
-				onBeforeSessionRefresh: reissueTcTokenAfterIdentityChange
-			})
-
-			if (result.action === 'no_identity_node') {
-				logger.info({ node }, 'unknown encrypt notification')
-			}
+			await processIdentityChangeNotification(node)
 		}
 	}
 
@@ -3098,6 +3223,57 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 	}
 
+	/**
+	 * The ack carries the server's participant-list hash (`phash`) for group sends.
+	 * Only a hash that differs from the one we sent means some devices were missed:
+	 * then repair sender keys and resend, at most once per message per 10 minutes
+	 * (the bound prevents the resend loop upstream warns about). Without a recorded
+	 * hash (e.g. sent before a restart) repair only, so the next send redistributes
+	 * the sender key, and leave missed devices to their retry receipts.
+	 */
+	const retryGroupMessageAfterParticipantHashMismatch = async (key: WAMessageKey, serverHash: string) => {
+		if (!key.remoteJid || !key.id || !isJidGroup(key.remoteJid)) {
+			return
+		}
+
+		const sentHash = sock.getSentGroupParticipantHash(key.remoteJid, key.id)
+		const action = participantHashAckAction(sentHash, serverHash)
+		if (action === 'none') {
+			logger.trace({ key, phash: serverHash }, 'participant hash matches')
+			return
+		}
+
+		const retryKey = `${key.remoteJid}:${key.id}`
+		if (participantHashRetryCache.get(retryKey)) {
+			logger.warn({ key }, 'skipping repeated participant-hash recovery')
+			return
+		}
+
+		participantHashRetryCache.set(retryKey, true)
+		if (action === 'repair') {
+			const recovery = await sock.repairGroupSenderKeyDistribution(key.remoteJid)
+			logger.info(
+				{ key, serverHash, recovery },
+				'repaired group sender keys for a message without a recorded participant hash'
+			)
+			return
+		}
+
+		const message = await getMessage(key)
+		if (!message) {
+			logger.warn({ key }, 'could not recover participant-hash mismatch because the message was not found')
+			return
+		}
+
+		const recovery = await sock.repairGroupSenderKeyDistribution(key.remoteJid)
+		logger.info({ key, sentHash, serverHash, recovery }, 'repaired group sender keys after participant-hash mismatch')
+		await relayMessage(key.remoteJid, message, {
+			messageId: key.id,
+			useUserDevicesCache: false,
+			useCachedGroupMetadata: false
+		})
+	}
+
 	const handleMessageAck = async (ack: BinaryNode) => {
 		const { attrs } = ack
 		const { from, id, server_id: serverId } = attrs
@@ -3116,19 +3292,14 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 		const key: WAMessageKey = { remoteJid: from, fromMe: true, id }
 
-		// WARNING: REFRAIN FROM ENABLING THIS FOR NOW. IT WILL CAUSE A LOOP
-		// // current hypothesis is that if pash is sent in the ack
-		// // it means -- the message hasn't reached all devices yet
-		// // we'll retry sending the message here
-		// if(attrs.phash) {
-		// 	logger.info({ attrs }, 'received phash in ack, resending message...')
-		// 	const msg = await getMessage(key)
-		// 	if(msg) {
-		// 		await relayMessage(key.remoteJid!, msg, { messageId: key.id!, useUserDevicesCache: false })
-		// 	} else {
-		// 		logger.warn({ attrs }, 'could not send message again, as it was not found')
-		// 	}
-		// }
+		if (attrs.phash) {
+			// A failed repair must not swallow the error-ack status update below
+			try {
+				await retryGroupMessageAfterParticipantHashMismatch(key, attrs.phash)
+			} catch (error) {
+				logger.warn({ key, err: error }, 'participant-hash recovery failed')
+			}
+		}
 
 		// error in acknowledgement,
 		// device could not display the message

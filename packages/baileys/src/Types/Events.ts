@@ -1,5 +1,6 @@
 import type { Boom } from '@hapi/boom'
 import { proto } from 'protococktail'
+import type { IdentityChangeResult } from '../Utils/identity-change-handler'
 import type { AuthenticationCreds, LIDMapping } from './Auth'
 import type { BusinessAgentUpdate, ChatAssignmentUpdate } from './BusinessAgent'
 import type { WACallEvent } from './Call'
@@ -113,6 +114,17 @@ export type BaileysEventMap = BusinessEventMap & {
 
 	'blocklist.set': { blocklist: string[] }
 	'blocklist.update': { blocklist: string[]; type: 'add' | 'remove' }
+
+	/** a peer's Signal identity changed; counters describe the local sender-key recovery */
+	'identity-change': {
+		jid: string
+		aliases: string[]
+		action: IdentityChangeResult['action']
+		groupsChecked: number
+		groupsUpdated: number
+		deviceEntriesRemoved: number
+		refreshedSessions: number
+	}
 
 	/** Receive an update on a call, including when the call was received, rejected, accepted */
 	call: WACallEvent[]
