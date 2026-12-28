@@ -1026,7 +1026,8 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					attrs: {
 						v: '2',
 						type,
-						count: participant!.count.toString()
+						count: participant!.count.toString(),
+						...extraAttrs
 					},
 					content: encryptedContent
 				})
@@ -1063,7 +1064,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			// ensure the message is only sent to that person
 			// if a retry receipt is sent to everyone -- it'll fail decryption for everyone else who received the msg
 			if (participant) {
-				if (isJidGroup(destinationJid)) {
+				if (isGroupOrStatus) {
 					stanza.attrs.to = destinationJid
 					stanza.attrs.participant = participant.jid
 				} else if (areJidsSameUser(participant.jid, isLidUser(participant.jid) ? meLid : meId)) {

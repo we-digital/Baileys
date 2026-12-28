@@ -141,15 +141,18 @@ session, or a pending pairing code, is left alone.
 
 ## Working sessions are kept, resends are readable (7.0.0-rc14-wdgtl.8)
 
-Clients saw "Waiting for this message" (BBC, 2026-12-28). Four changes:
+Clients saw "Waiting for this message" (BBC, 2026-12-28). Five changes:
 
 - `getUSyncDevices` forces new keys only for newly mapped LIDs. It used to replace the open session
   with the contact's phone on every device-cache miss (port of upstream d89b37a934, #2901).
 - A failed decrypt attempt no longer changes a session (`installLibSignalSessionIsolation`).
   libsignal-node 6 steps the ratchet before it checks the MAC, so an answer on an older session broke
   the open one. The session that decrypts becomes the open one, as in the reference libsignal. An open
-  session that was damaged before this version counts as missing and gets new keys on the next send.
+  session damaged before it was ever answered counts as missing and gets new keys on the next send; an
+  answered one that was damaged recovers when the peer writes, or through a retry.
   Drop this when the fork moves to libsignal 7.
 - A retry is encrypted once and sent only to the device that asked, also for a primary phone and for
   our own LID devices (ports of upstream #3082 and 9cb5a16c60). The double encryption was rejected with 479.
+- A stale session is dropped under the address it is stored at (`deleteSession` resolves a phone number
+  to its LID), so a retry from a phone-number address also ends in new keys.
 - One retry receipt counts once against `maxMsgRetryCount`, not twice.

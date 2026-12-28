@@ -166,4 +166,10 @@ describe('retry resend encryption', () => {
 		expect(encs).toHaveLength(1)
 		expect(encs[0]!.attrs.count).toBe('1')
 	})
+
+	it('sends a status resend to the status address, for the device that asked', async () => {
+		const { attrs } = await relayRetry('222222222222222@lid', 'status@broadcast')
+		expect(attrs.to).toBe('status@broadcast')
+		expect(attrs.participant).toBe('222222222222222@lid')
+	})
 })

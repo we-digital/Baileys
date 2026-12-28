@@ -392,10 +392,14 @@ export function makeLibSignalRepository(
 
 			// Convert JIDs to signal addresses and prepare for bulk deletion
 			const sessionUpdates: { [key: string]: null } = {}
-			jids.forEach(jid => {
-				const addr = jidToSignalProtocolAddress(jid)
-				sessionUpdates[addr.toString()] = null
-			})
+			for (const jid of jids) {
+				sessionUpdates[jidToSignalProtocolAddress(jid).toString()] = null
+				// loadSession and storeSession keep a mapped phone number's session under its LID
+				if (isPnUser(jid) || isHostedPnUser(jid)) {
+					const lid = await lidMapping.getLIDForPN(jid)
+					if (lid) sessionUpdates[jidToSignalProtocolAddress(lid).toString()] = null
+				}
+			}
 
 			// Single transaction for all deletions
 			return parsedKeys.transaction(async () => {
