@@ -138,3 +138,18 @@ Ported from upstream #3020 (released in v7.2.0): before pairing, the server can 
 socket now makes a new secret, emits `creds.update`, shows the same ref with it and acks the
 notification (the ack used to throw, because `creds.me` is unset before pairing). A paired
 session, or a pending pairing code, is left alone.
+
+## Working sessions are kept, resends are readable (7.0.0-rc14-wdgtl.8)
+
+Clients saw "Waiting for this message" (BBC, 2026-12-28). Four changes:
+
+- `getUSyncDevices` forces new keys only for newly mapped LIDs. It used to replace the open session
+  with the contact's phone on every device-cache miss (port of upstream d89b37a934, #2901).
+- A failed decrypt attempt no longer changes a session (`installLibSignalSessionIsolation`).
+  libsignal-node 6 steps the ratchet before it checks the MAC, so an answer on an older session broke
+  the open one. The session that decrypts becomes the open one, as in the reference libsignal. An open
+  session that was damaged before this version counts as missing and gets new keys on the next send.
+  Drop this when the fork moves to libsignal 7.
+- A retry is encrypted once and sent only to the device that asked, also for a primary phone and for
+  our own LID devices (ports of upstream #3082 and 9cb5a16c60). The double encryption was rejected with 479.
+- One retry receipt counts once against `maxMsgRetryCount`, not twice.

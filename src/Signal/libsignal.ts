@@ -52,8 +52,14 @@ const LIBSIGNAL_SESSION_LOG_REDACTION = Symbol.for('baileys.libsignal-session-lo
 // Mirrors CLOSED_SESSIONS_MAX in libsignal@6 src/session_record.js
 const LIBSIGNAL_CLOSED_SESSIONS_MAX = 40
 
+// ChainType.RECEIVING in libsignal src/chain_type.js
+const CHAIN_TYPE_RECEIVING = 2
+
 type LibSignalSessionEntry = {
 	indexInfo: { closed: number }
+	pendingPreKey?: unknown
+	_chains: Record<string, { chainType: number }>
+	serialize(): unknown
 }
 
 type LibSignalSessionRecord = {
@@ -114,6 +120,75 @@ export const installLibSignalSessionLogRedaction = () => {
 }
 
 installLibSignalSessionLogRedaction()
+
+const LIBSIGNAL_SESSION_ISOLATION = Symbol.for('baileys.libsignal-session-isolation')
+
+type LibSignalCipherPrototype = {
+	decryptWithSessions(
+		this: unknown,
+		data: Buffer,
+		sessions: LibSignalSessionEntry[]
+	): Promise<{ session: LibSignalSessionEntry; plaintext: Buffer }>
+	[LIBSIGNAL_SESSION_ISOLATION]?: boolean
+}
+
+/**
+ * libsignal-node tries an incoming message on every stored session and steps the ratchet
+ * before it checks the MAC. A session that does not match is left changed, and the record is
+ * saved once another session matches: the open session loses its sending chain, and every
+ * message we encrypt with it afterwards is undecryptable for the peer.
+ *
+ * Restore each session that failed, and make the session that did decrypt the open one, as
+ * the reference libsignal does (promote_old_session): it is the one the peer is using.
+ */
+export const installLibSignalSessionIsolation = () => {
+	const prototype = libsignal.SessionCipher.prototype as unknown as LibSignalCipherPrototype
+	if (prototype[LIBSIGNAL_SESSION_ISOLATION]) {
+		return
+	}
+
+	const decryptWithSessions = prototype.decryptWithSessions
+	prototype.decryptWithSessions = async function (data, sessions) {
+		const snapshots = sessions.map(session => session.serialize())
+		const restore = (except?: LibSignalSessionEntry) => {
+			for (const [i, session] of sessions.entries()) {
+				if (session === except) continue
+				const SessionEntry = session.constructor as unknown as { deserialize(data: unknown): LibSignalSessionEntry }
+				delete session.pendingPreKey
+				Object.assign(session, SessionEntry.deserialize(snapshots[i]))
+			}
+		}
+
+		try {
+			const result = await decryptWithSessions.call(this, data, sessions)
+			restore(result.session)
+			if (result.session.indexInfo.closed !== -1) {
+				for (const session of sessions) {
+					if (session.indexInfo.closed === -1) session.indexInfo.closed = Date.now()
+				}
+
+				result.session.indexInfo.closed = -1
+			}
+
+			return result
+		} catch (error) {
+			restore()
+			throw error
+		}
+	}
+
+	Object.defineProperty(prototype, LIBSIGNAL_SESSION_ISOLATION, { value: true })
+}
+
+installLibSignalSessionIsolation()
+
+/**
+ * A session still waiting for the peer's first answer cannot have a receiving chain: a
+ * successful decrypt clears pendingPreKey. Such a session was damaged by the fault described
+ * above, before the isolation existed, and the peer cannot read what we encrypt with it.
+ */
+const isDamagedSession = (session: LibSignalSessionEntry | undefined) =>
+	!!session?.pendingPreKey && Object.values(session._chains).some(chain => chain.chainType === CHAIN_TYPE_RECEIVING)
 
 export function makeLibSignalRepository(
 	auth: SignalAuthState,
@@ -299,6 +374,11 @@ export function makeLibSignalRepository(
 
 				if (!session.haveOpenSession()) {
 					return { exists: false, reason: 'no open session' }
+				}
+
+				const record = session as unknown as { getOpenSession(): LibSignalSessionEntry | undefined }
+				if (isDamagedSession(record.getOpenSession())) {
+					return { exists: false, reason: 'damaged session' }
 				}
 
 				return { exists: true }

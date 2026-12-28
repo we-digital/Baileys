@@ -1477,11 +1477,6 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			msgs.push(msg)
 		}
 
-		// if it's the primary jid sending the request
-		// just re-send the message to everyone
-		// prevents the first message decryption failure
-		const sendToAll = !jidDecode(participant)?.device
-
 		const sessionId = signalRepository.jidToSignalProtocolAddress(participant)
 		let injectedFromBundle = false
 
@@ -1547,7 +1542,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 
 		if (!injectedFromBundle) {
-			await assertSessions([participant], true)
+			// fetch keys only when no usable session is left: the checks above dropped a stale one
+			await assertSessions([participant])
 		}
 
 		if (isJidGroup(remoteJid)) {
@@ -1555,24 +1551,20 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 
 		logger.debug(
-			{ participant, sendToAll, shouldRecreateSession, recreateReason, injectedFromBundle },
+			{ participant, shouldRecreateSession, recreateReason, injectedFromBundle },
 			'prepared session for retry resend'
 		)
 
 		for (const [i, msg] of msgs.entries()) {
 			if (!ids[i]) continue
 
-			if (msg && (await willSendMessageAgain(ids[i], participant))) {
-				await updateSendMessageAgainCount(ids[i], participant)
-				const msgRelayOpts: MessageRelayOptions = { messageId: ids[i] }
-
-				if (sendToAll) {
-					msgRelayOpts.useUserDevicesCache = false
-				} else {
-					msgRelayOpts.participant = {
-						jid: participant,
-						count: +retryNode.attrs.count!
-					}
+			// ids[0] was counted against the retry budget by handleReceipt
+			if (msg && (i === 0 || (await willSendMessageAgain(ids[i], participant)))) {
+				if (i > 0) await updateSendMessageAgainCount(ids[i], participant)
+				// only the device that asked gets the resend, a primary phone too
+				const msgRelayOpts: MessageRelayOptions = {
+					messageId: ids[i],
+					participant: { jid: participant, count: retryCount }
 				}
 
 				await relayMessage(key.remoteJid!, msg, msgRelayOpts)
