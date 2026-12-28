@@ -75,6 +75,7 @@ import {
 	processGroupHistoryBundle
 } from '../Utils/group-history'
 import { getBizNodeForMessage } from '../Utils/interactive-messages'
+import { emitLidPnMappings, getLidPnMappingFromAlt } from '../Utils/lid-mapping-events'
 import { makeLockManager } from '../Utils/lock-manager'
 import { makeKeyedMutex } from '../Utils/make-mutex'
 import type { RetryReason } from '../Utils/message-retry-manager'
@@ -2884,6 +2885,11 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				await lidMigrationLocks.withLock({ namespace: 'lid-migration', id: alt }, async () => {
 					const altServer = jidDecode(alt)?.server
 					const primaryJid = msg.key.participant || msg.key.remoteJid!
+					// upstream stores the pair silently; consumers reconcile contacts on lid-mapping.update
+					const altMapping = getLidPnMappingFromAlt(primaryJid, alt)
+					const isNewAltMapping =
+						!!altMapping &&
+						jidNormalizedUser((await signalRepository.lidMapping.getPNForLID(altMapping.lid)) || '') !== altMapping.pn
 					// Skip the store + migrate ONLY when the existing mapping
 					// already matches the incoming `primaryJid`. A bare
 					// existence check would freeze a stale mapping forever:
@@ -2903,6 +2909,10 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 							await signalRepository.lidMapping.storeLIDPNMappings([{ lid: primaryJid, pn: alt }])
 							await signalRepository.migrateSession(alt, primaryJid)
 						}
+					}
+
+					if (altMapping && isNewAltMapping) {
+						emitLidPnMappings(ev, [altMapping])
 					}
 				})
 			}
