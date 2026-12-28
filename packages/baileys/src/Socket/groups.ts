@@ -47,7 +47,11 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 		return metadata
 	}
 
-	const groupFetchAllParticipating = async () => {
+	/**
+	 * @param emitUpdate pass `false` to get the groups without a `groups.update` event
+	 * (internal scans that only need the IDs must not make consumers refresh every group)
+	 */
+	const groupFetchAllParticipating = async (emitUpdate = true) => {
 		const result = await query({
 			tag: 'iq',
 			attrs: {
@@ -82,7 +86,9 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 		}
 
 		// TODO: properly parse LID / PN DATA
-		sock.ev.emit('groups.update', Object.values(data))
+		if (emitUpdate) {
+			sock.ev.emit('groups.update', Object.values(data))
+		}
 
 		return data
 	}

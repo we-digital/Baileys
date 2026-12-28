@@ -17,7 +17,10 @@ const isPn = (jid: string) => isPnUser(jid) || isHostedPnUser(jid)
 export class LIDMappingStore {
 	private readonly mappingCache = new LRUCache<string, string>({
 		ttl: 3 * 24 * 60 * 60 * 1000, // 7 days
-		ttlAutopurge: true,
+		// bounded and without a purge timer per entry: the cache only mirrors persisted
+		// mappings, so an evicted or expired entry is just a store read on its next use
+		max: 10000,
+		ttlAutopurge: false,
 		updateAgeOnGet: true
 	})
 	private readonly keys: SignalKeyStoreWithTransaction

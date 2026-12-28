@@ -35,6 +35,7 @@ import {
 import { storeAppStateSyncKey } from './app-state'
 import { getKeyAuthor, toNumber } from './generics'
 import { downloadAndProcessHistorySyncNotification } from './history'
+import { emitLidPnMappings } from './lid-mapping-events'
 import { makeLockManager } from './lock-manager'
 import type { ILogger } from './logger'
 import { decryptMessageAddon, getMessageAddonKind, makeAddonParentLookup } from './message-addon'
@@ -689,9 +690,12 @@ const processMessage = async (
 
 						if (data.lidPnMappings?.length) {
 							logger?.debug({ count: data.lidPnMappings.length }, 'processing LID-PN mappings from history sync')
-							await signalRepository.lidMapping
-								.storeLIDPNMappings(data.lidPnMappings)
-								.catch(err => logger?.warn({ err }, 'failed to store LID-PN mappings from history sync'))
+							const lidPnMappings = data.lidPnMappings
+							// upstream stores these silently; consumers reconcile contacts on lid-mapping.update
+							await signalRepository.lidMapping.storeLIDPNMappings(lidPnMappings).then(
+								() => emitLidPnMappings(ev, lidPnMappings),
+								err => logger?.warn({ err }, 'failed to store LID-PN mappings from history sync')
+							)
 						}
 
 						await storeTcTokensFromHistorySync(data.chats, signalRepository, keyStore, logger)

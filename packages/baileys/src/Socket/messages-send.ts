@@ -50,7 +50,9 @@ import {
 	getStatusMentionMetaAttrs,
 	getUrlFromDirectPath,
 	getWAUploadToServer,
+	groupParticipantHash,
 	hasGroupStatusWrapper,
+	invalidateGroupSenderKeyMemoryForIdentities,
 	MAX_STATUS_MENTIONS,
 	type MediaDownloadOptions,
 	MessageRetryManager,
@@ -371,6 +373,12 @@ export const makeMessagesSocket = (
 		})
 	/** Serializes writes to userDevicesCache across USync refresh and device-notification handling. */
 	const devicesMutex = makeMutex()
+
+	/**
+	 * Participant-list hash (`phash`) sent with each group message, keyed by `group:msgId`.
+	 * The server answers with its own hash in the ack; recovery only runs when they differ.
+	 */
+	const sentGroupParticipantHashes = new LRUCache<string, string>({ max: 4096, ttl: 10 * 60 * 1000 })
 
 	/** scheduled messages waiting to be revealed or posted, and reveal keys that came before their message */
 	const scheduledMessageCache: CacheStore =
@@ -1566,6 +1574,18 @@ export const makeMessagesSocket = (
 					const groupAddressingMode = additionalAttributes?.['addressing_mode'] || groupData?.addressingMode || 'lid'
 					const groupSenderIdentity = groupAddressingMode === 'lid' && meLid ? meLid : meId
 
+					if (isGroup) {
+						// whatsmeow sendGroup: the server compares this with its own participant-list hash and
+						// puts its hash on the ack only when they differ (see handleMessageAck)
+						const phash = groupParticipantHash(
+							devices.map(d => d.jid),
+							groupSenderIdentity
+						)
+						additionalAttributes = { ...additionalAttributes, phash }
+						sentGroupParticipantHashes.set(`${destinationJid}:${msgId}`, phash)
+						logger.debug({ msgId, jid: destinationJid, phash, devices: devices.length }, 'group participant hash')
+					}
+
 					const { ciphertext, senderKeyDistributionMessage } = await signalRepository.encryptGroupMessage({
 						group: destinationJid,
 						data: bytes,
@@ -2118,6 +2138,50 @@ export const makeMessagesSocket = (
 				`sender-key-memory:${jid}`
 			)
 		)
+
+	/** the lock every write of one group's sender-key-memory takes: the group's relay mutex, then its key transaction */
+	const withGroupSenderKeyMemoryLock = <T>(groupJid: string, work: () => Promise<T>) =>
+		groupRelayMutex.mutex(groupJid, () => authState.keys.transaction(work, `sender-key-memory:${groupJid}`))
+
+	/**
+	 * Removes the sender-key delivery markers of the given identities (PN and LID user JIDs) from the
+	 * given groups, so the next send to each affected group gives their devices the sender key again.
+	 * Each affected group is written under the same lock as a send to it.
+	 */
+	const invalidateGroupSenderKeysForIdentities = (groupJids: string[], identityJids: string[]) =>
+		invalidateGroupSenderKeyMemoryForIdentities(authState.keys, groupJids, identityJids, withGroupSenderKeyMemoryLock)
+
+	/**
+	 * Fully repair group sender-key distribution after device or Signal identity
+	 * drift. This deliberately bypasses the user-device cache and forces fresh
+	 * pairwise sessions before clearing the group's SKDM delivery memory.
+	 * Must not be called from inside a send to the same group (it takes the group's relay lock).
+	 */
+	const repairGroupSenderKeyDistribution = async (jid: string) => {
+		if (!isJidGroup(jid)) {
+			throw new Boom('Group sender-key recovery requires a group JID', { statusCode: 400 })
+		}
+
+		const metadata = await groupMetadata(jid)
+		const participantJids = metadata.participants.map(participant => participant.id)
+		const devices = await getUSyncDevices(participantJids, false, false)
+		const sessionTargets = devices
+			.filter(device => !isHostedLidUser(device.jid) && !isHostedPnUser(device.jid) && device.device !== 99)
+			.map(device => device.jid)
+
+		if (sessionTargets.length) {
+			await assertSessions(sessionTargets, true)
+		}
+
+		await resetGroupSenderKeyMemory(jid)
+
+		return {
+			groupJid: jid,
+			participantCount: participantJids.length,
+			deviceCount: devices.length,
+			sessionCount: sessionTargets.length
+		}
+	}
 
 	/**
 	 * The next group send gives this device the sender key again; the others keep theirs
@@ -2857,6 +2921,11 @@ export const makeMessagesSocket = (
 		sendGroupHistory,
 		resetGroupSenderKeyMemory,
 		forgetGroupSenderKey,
+		invalidateGroupSenderKeysForIdentities,
+		repairGroupSenderKeyDistribution,
+		/** the `phash` sent with a group message in the last 10 minutes, if any */
+		getSentGroupParticipantHash: (groupJid: string, msgId: string) =>
+			sentGroupParticipantHashes.get(`${groupJid}:${msgId}`),
 		sendReceipt,
 		sendReceipts,
 		readMessages,
