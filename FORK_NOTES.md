@@ -33,6 +33,13 @@ These were fork patches on rc14 and are not carried any more:
   debounce, in-flight guard, companion/self/offline/no-session skips and tctoken reissue.
 - `forgetGroupSenderKey` / `resetGroupSenderKeyMemory` and the per-group relay lock
   (`groupRelayMutex` + `keys.transaction(..., 'sender-key-memory:<jid>')`).
+- The rc14-wdgtl.8 fixes for "Waiting for this message" (2026-12-28) are all upstream:
+  `getUSyncDevices` forces new keys only for newly mapped LIDs (d89b37a934, #2901); a retry is
+  encrypted once and goes only to the device that asked (#3082, 9cb5a16c60); `deleteSession`
+  drops a session at its wire address, so a phone number resolves to its LID; one retry receipt
+  counts once. The `decryptWithSessions` wrapper is not needed: libsignal 7 decrypts on a
+  snapshot in the core and commits only what a successful decrypt changed. The rc14 check for a
+  session damaged before that fix is not ported; such a session recovers through a retry.
 
 ## Local behavior (still ours)
 
