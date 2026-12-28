@@ -332,16 +332,28 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			const lidResults = result.list.filter(a => !!a.lid)
 			if (lidResults.length > 0) {
 				logger.trace('Storing LID maps from device call')
-				await signalRepository.lidMapping.storeLIDPNMappings(lidResults.map(a => ({ lid: a.lid as string, pn: a.id })))
+				// Only pairs with a PN side can add a mapping; a query addressed by LID just echoes the LID
+				const pairs = lidResults.map(a => ({ lid: a.lid as string, pn: a.id }))
+				const stored = await signalRepository.lidMapping.storeLIDPNMappings(
+					pairs.filter(({ lid, pn }) => !!isLidUser(lid) !== !!isLidUser(pn))
+				)
+				const newLidUsers = new Set(stored.map(p => p.lidUser))
+				const lids = pairs.map(p => p.lid)
+				const isNewlyMapped = (lid: string) => newLidUsers.has(jidDecode(lid)?.user ?? '')
 
-				// Force-refresh sessions for newly mapped LIDs to align identity addressing
-				try {
-					const lids = lidResults.map(a => a.lid as string)
-					if (lids.length) {
-						await assertSessions(lids, true)
+				// Force-refresh sessions only for newly mapped LIDs. This runs on every device-cache miss:
+				// forcing known LIDs replaced a working session with the contact's phone on almost every
+				// send and left pending sessions the phone could not decrypt (upstream d89b37a934, #2901).
+				for (const [targets, force] of [
+					[lids.filter(isNewlyMapped), true],
+					[lids.filter(lid => !isNewlyMapped(lid)), false]
+				] as const) {
+					if (!targets.length) continue
+					try {
+						await assertSessions(targets, force)
+					} catch (err) {
+						logger.warn({ err, count: targets.length, force }, 'failed to assert sessions for mapped LIDs')
 					}
-				} catch (e) {
-					logger.warn({ e, count: lidResults.length }, 'failed to assert sessions for newly mapped LIDs')
 				}
 			}
 
@@ -699,17 +711,10 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 
 		const extraAttrs: BinaryNodeAttributes = {}
 
-		if (participant) {
-			if (!isGroup && !isStatus) {
-				additionalAttributes = { ...additionalAttributes, device_fanout: 'false' }
-			}
-
-			const { user, device } = jidDecode(participant.jid)!
-			devices.push({
-				user,
-				device,
-				jid: participant.jid
-			})
+		// A retry is encrypted once, in the retry block below. Adding the requester to the fan-out too
+		// encrypts it twice and the server rejects the stanza with 479 (upstream #2781, #3082).
+		if (participant && !isGroup && !isStatus) {
+			additionalAttributes = { ...additionalAttributes, device_fanout: 'false' }
 		}
 
 		await authState.keys.transaction(async () => {
@@ -1009,6 +1014,8 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 						})
 					: encodeWAMessage(messageToSend)
 
+				await assertSessions([participant!.jid])
+
 				const { type, ciphertext: encryptedContent } = await signalRepository.encryptMessage({
 					data: encodedMessageToSend,
 					jid: participant!.jid
@@ -1019,7 +1026,8 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					attrs: {
 						v: '2',
 						type,
-						count: participant!.count.toString()
+						count: participant!.count.toString(),
+						...extraAttrs
 					},
 					content: encryptedContent
 				})
@@ -1056,10 +1064,10 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			// ensure the message is only sent to that person
 			// if a retry receipt is sent to everyone -- it'll fail decryption for everyone else who received the msg
 			if (participant) {
-				if (isJidGroup(destinationJid)) {
+				if (isGroupOrStatus) {
 					stanza.attrs.to = destinationJid
 					stanza.attrs.participant = participant.jid
-				} else if (areJidsSameUser(participant.jid, meId)) {
+				} else if (areJidsSameUser(participant.jid, isLidUser(participant.jid) ? meLid : meId)) {
 					stanza.attrs.to = participant.jid
 					stanza.attrs.recipient = destinationJid
 				} else {

@@ -44,4 +44,17 @@ describe('LIDMappingStore', () => {
 			expect(result).toBeNull()
 		})
 	})
+
+	describe('storeLIDPNMappings', () => {
+		it('returns only the pairs it wrote', async () => {
+			// @ts-ignore
+			mockKeys.get.mockResolvedValue({ '111': '900' })
+
+			const stored = await lidMappingStore.storeLIDPNMappings([
+				{ lid: '900@lid', pn: '111@s.whatsapp.net' },
+				{ lid: '901@lid', pn: '112@s.whatsapp.net' }
+			])
+			expect(stored).toEqual([{ pnUser: '112', lidUser: '901' }])
+		})
+	})
 })
