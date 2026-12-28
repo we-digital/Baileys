@@ -78,7 +78,6 @@ const makeMemoryKeys = (): SignalKeyStore => {
 	}
 }
 
-
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 /** A phone refuses our message twice, without a key bundle; the session with it is stored under its LID */
